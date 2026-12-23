@@ -58,11 +58,13 @@ location /healthz {
 }
 ```
 
-Lalu di **Vercel → Project Settings → Environment Variables**, tambahkan:
+Lalu di **Admin Dashboard Payment Proxy → Pengaturan → Provider → GoBiz**, tempel URL domain reverse proxy kamu di kolom **URL Reverse Proxy VPS Agent** (tidak perlu set env di Vercel atau redeploy!):
 ```
-GOBIZ_AGENT_WAKE_URL=https://gobiz-agent.domainmu.com/wake
+https://gobiz-agent.domainmu.com
 ```
-Redeploy Vercel satu kali. Setelah itu set di Portainer:
+*(Alternatif: tetap mendukung fallback env `GOBIZ_AGENT_WAKE_URL` di Vercel jika kolom di UI dikosongkan.)*
+
+Setelah itu set di Portainer:
 ```
 IDLE_MIN_INTERVAL_MS=60000
 IDLE_MAX_INTERVAL_MS=120000
