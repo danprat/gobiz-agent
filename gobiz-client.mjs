@@ -312,7 +312,34 @@ export class GoBizClient {
     this.refreshToken = null;
     this.expiresAt = null;
     this.merchantId = null;
+    this.merchantName = null;
+    this.authState = "not_authenticated";
+    this.authMethod = null;
+    this.lastAuthEvent = null;
+    this.lastAuthAt = null;
+    this.lastAuthError = null;
     this._sessionLoaded = false;
+  }
+
+  _recordAuth(state, { method = this.authMethod, event = null, error = null } = {}) {
+    this.authState = state;
+    if (method !== undefined) this.authMethod = method;
+    if (event) this.lastAuthEvent = event;
+    this.lastAuthAt = new Date().toISOString();
+    this.lastAuthError = error;
+  }
+
+  getAuthSnapshot() {
+    return {
+      authState: this.authState,
+      authMethod: this.authMethod,
+      merchantId: this.merchantId,
+      merchantName: this.merchantName,
+      tokenExpiresAt: this.expiresAt,
+      lastAuthEvent: this.lastAuthEvent,
+      lastAuthAt: this.lastAuthAt,
+      lastAuthError: this.lastAuthError,
+    };
   }
 
   async readSessionFile() {
@@ -362,7 +389,16 @@ export class GoBizClient {
       : cleanStrOrNull(saved.refreshToken) || cleanStrOrNull(this.envRefreshToken);
     this.expiresAt = envTokenChanged && this.envAccessToken ? null : parseIsoOrNull(saved.expiresAt);
     this.merchantId = cleanStrOrNull(this.envMerchantId) || cleanStrOrNull(saved.merchantId);
+    this.merchantName = cleanStrOrNull(saved.merchantName);
     this._sessionLoaded = true;
+
+    if (this.accessToken && !this.isTokenNearExpiry()) {
+      this._recordAuth("authenticated", {
+        method: envTokenChanged && this.envAccessToken ? "manual_token" : "session_cache",
+        event: "session_loaded",
+        error: null,
+      });
+    }
 
     if (envTokenChanged) {
       await this.writeSessionPatch({
@@ -455,7 +491,13 @@ export class GoBizClient {
         const res = await this._postAuthEndpoint(`${GOBIZ_API_BASE}/goid/token`, headers, payload);
         if (res.ok && res.data?.access_token) {
           this.logger.info?.("[GoBiz] Access token berhasil diperbarui via refresh_token.");
-          return await this._persistAuthResult(res.data);
+          const persisted = await this._persistAuthResult(res.data);
+          this._recordAuth("authenticated", {
+            method: "refresh_token",
+            event: "token_refreshed",
+            error: null,
+          });
+          return persisted;
         }
       } catch (err) {
         this.logger.warn?.(`[GoBiz] Percobaan refresh_token gagal: ${err.message}`);
@@ -501,16 +543,22 @@ export class GoBizClient {
     );
 
     if (!tokenRes.ok || tokenRes.data?.errors?.length > 0 || !tokenRes.data?.access_token) {
-      throw new GoBizAuthError(
-        `Login GoBiz gagal (HTTP ${tokenRes.status}): ${extractGoBizError(
-          tokenRes.data,
-          "Password salah, OTP diperlukan, atau diblokir WAF",
-        )}`,
-      );
+      const msg = `Login GoBiz gagal (HTTP ${tokenRes.status}): ${extractGoBizError(
+        tokenRes.data,
+        "Password salah, OTP diperlukan, atau diblokir WAF",
+      )}`;
+      this._recordAuth("auth_error", { method: "password", event: "auth_error", error: msg });
+      throw new GoBizAuthError(msg);
     }
 
     this.logger.info?.(`[GoBiz] Login password berhasil (${this.email}).`);
-    return this._persistAuthResult(tokenRes.data);
+    const persisted = await this._persistAuthResult(tokenRes.data);
+    this._recordAuth("authenticated", {
+      method: "password",
+      event: "login_success",
+      error: null,
+    });
+    return persisted;
   }
 
   async ensureAuthenticated({ forceRefresh = false, signal = null } = {}) {
@@ -534,9 +582,10 @@ export class GoBizClient {
       return this.accessToken;
     }
 
-    throw new GoBizAuthError(
-      "Token GoBiz expired/tidak tersedia dan tidak ada GOBIZ_EMAIL/GOBIZ_PASSWORD untuk re-login.",
-    );
+    const msg =
+      "Token GoBiz expired/tidak tersedia dan tidak ada GOBIZ_EMAIL/GOBIZ_PASSWORD untuk re-login.";
+    this._recordAuth("logged_out", { event: "logged_out", error: msg });
+    throw new GoBizAuthError(msg);
   }
 
   async _fetchWithAuthRetry(url, initFactory, signal = null) {
@@ -552,7 +601,9 @@ export class GoBizClient {
       await this.ensureAuthenticated({ forceRefresh: true, signal });
       res = await fetch(url, { ...initFactory(this.accessToken), signal: buildSignal() });
       if (res.status === 401) {
-        throw new GoBizAuthError("GoBiz tetap mengembalikan HTTP 401 setelah refresh sesi.");
+        const msg = "GoBiz mengembalikan HTTP 401 (sesi berakhir / ke-logout).";
+        this._recordAuth("logged_out", { event: "logged_out", error: msg });
+        throw new GoBizAuthError(msg);
       }
     }
     return res;
@@ -603,9 +654,50 @@ export class GoBizClient {
     }
 
     this.merchantId = merchants[0].id;
-    await this.writeSessionPatch({ merchantId: this.merchantId });
+    this.merchantName = merchants[0].merchantName;
+    await this.writeSessionPatch({ merchantId: this.merchantId, merchantName: this.merchantName });
     this.logger.info?.(`[GoBiz] Merchant terdeteksi: ${merchants[0].merchantName} (${this.merchantId})`);
-    return { merchantId: this.merchantId, merchantName: merchants[0].merchantName };
+    return { merchantId: this.merchantId, merchantName: this.merchantName };
+  }
+
+  async verifySessionLive(signal = null) {
+    const res = await this._fetchWithAuthRetry(
+      `${GOBIZ_API_BASE}/v1/merchants/search`,
+      (token) => ({
+        method: "POST",
+        headers: buildGoBizHeaders(crypto.randomUUID(), token),
+        body: JSON.stringify({ from: 0, to: 1, _source: ["id", "merchant_name"] }),
+      }),
+      signal,
+    );
+    const rawBody = await res.text();
+    const data = parseJsonSafe(rawBody);
+    if (!res.ok) {
+      throw new Error(
+        `Verifikasi live GoBiz gagal (HTTP ${res.status}): ${extractGoBizError(data, res.statusText)}`,
+      );
+    }
+
+    let list = [];
+    if (Array.isArray(data)) list = data;
+    else if (Array.isArray(data?.merchants)) list = data.merchants;
+    else if (Array.isArray(data?.hits)) list = data.hits;
+    else if (Array.isArray(data?.hits?.hits)) list = data.hits.hits.map((h) => h?._source || h);
+    else if (Array.isArray(data?.data)) list = data.data;
+
+    const first = list[0];
+    if (first) {
+      const id = cleanStrOrNull(first?.id ?? first?.merchant_id);
+      const name = cleanStrOrNull(first?.merchant_name ?? first?.name);
+      if (!this.merchantId && id) this.merchantId = id;
+      if (name) this.merchantName = name;
+    }
+
+    this._recordAuth("authenticated", {
+      event: this.lastAuthEvent ?? "session_loaded",
+      error: null,
+    });
+    return this.getAuthSnapshot();
   }
 
   async _fetchAnalyticsRaw({ startTimeIso, endTimeIso, size, signal = null }) {

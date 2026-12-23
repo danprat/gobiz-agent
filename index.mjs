@@ -489,6 +489,47 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (req.method === "GET" && urlPath === "/status") {
+    const provided = extractRequestSecret(req);
+    if (!provided || !constantTimeEquals(provided, GOBIZ_WEBHOOK_SECRET)) {
+      sendJson(res, 401, { ok: false, error: "Unauthorized" });
+      return;
+    }
+
+    const reqUrl = new URL(req.url ?? "/status", "http://127.0.0.1");
+    const verifyParam = (reqUrl.searchParams.get("verify") ?? "").trim().toLowerCase();
+    const shouldVerify = verifyParam === "1" || verifyParam === "true";
+    let verifiedLive = false;
+
+    if (shouldVerify) {
+      try {
+        await client.verifySessionLive(shutdownAbort.signal);
+        verifiedLive = true;
+      } catch (err) {
+        if (!client.lastAuthError) {
+          client._recordAuth("auth_error", {
+            event: "auth_error",
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    }
+
+    sendJson(res, 200, {
+      ok: true,
+      agentOnline: true,
+      verifiedLive,
+      ...client.getAuthSnapshot(),
+      mode: gatewayState.active ? "active" : "idle",
+      pendingCount: gatewayState.pendingCount,
+      consecutiveErrors,
+      consecutiveAuthErrors,
+      lastGatewaySyncAt: lastSuccessAtMs > 0 ? new Date(lastSuccessAtMs).toISOString() : null,
+      uptimeSec: Math.floor((Date.now() - startedAtMs) / 1000),
+    });
+    return;
+  }
+
   if (req.method === "POST" && urlPath === "/wake") {
     const provided = extractRequestSecret(req);
     if (!provided || !constantTimeEquals(provided, GOBIZ_WEBHOOK_SECRET)) {
@@ -541,7 +582,7 @@ process.on("SIGTERM", () => void shutdown("SIGTERM"));
 await loadSeenIds();
 server.listen(AGENT_PORT, AGENT_HOST, () => {
   logger.info(
-    `HTTP /healthz & /wake listening di http://${AGENT_HOST}:${AGENT_PORT} | gateway=${GATEWAY_BASE_URL} | poll=${POLL_INTERVAL_MS}ms | idle=${IDLE_MIN_INTERVAL_MS}..${IDLE_MAX_INTERVAL_MS}ms | seenCache=${seenIds.size}`,
+    `HTTP /healthz, /status & /wake listening di http://${AGENT_HOST}:${AGENT_PORT} | gateway=${GATEWAY_BASE_URL} | poll=${POLL_INTERVAL_MS}ms | idle=${IDLE_MIN_INTERVAL_MS}..${IDLE_MAX_INTERVAL_MS}ms | seenCache=${seenIds.size}`,
   );
 });
 

@@ -48,6 +48,11 @@ location /wake {
     proxy_set_header Host $host;
     proxy_set_header X-Real-IP $remote_addr;
 }
+location /status {
+    proxy_pass http://127.0.0.1:3100/status;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+}
 location /healthz {
     proxy_pass http://127.0.0.1:3100/healthz;
 }
@@ -62,7 +67,7 @@ Redeploy Vercel satu kali. Setelah itu set di Portainer:
 IDLE_MIN_INTERVAL_MS=60000
 IDLE_MAX_INTERVAL_MS=120000
 ```
-Endpoint `/wake` tetap aman karena dilindungi Bearer `GOBIZ_WEBHOOK_SECRET` (`timingSafeEqual`).
+Endpoint `/wake` dan `/status` tetap aman karena dilindungi Bearer `GOBIZ_WEBHOOK_SECRET` (`timingSafeEqual`). Tombol **Tes Koneksi** di Admin Settings → Provider → GoBiz memanggil `GET /status?verify=1` untuk cek manual status login live GoBiz (online/ke-logout/expired token) tanpa membebani DB.
 
 ---
 
