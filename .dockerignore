@@ -1,0 +1,7 @@
+.env
+.gobiz-session.json*
+node_modules
+README.md
+ecosystem.config.cjs
+docker-compose.yml
+.git

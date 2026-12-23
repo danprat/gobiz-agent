@@ -1,0 +1,42 @@
+services:
+  gobiz-agent:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: gobiz-agent
+    restart: unless-stopped
+    init: true
+    mem_limit: 128m
+    cpus: "0.25"
+    environment:
+      - GATEWAY_BASE_URL=${GATEWAY_BASE_URL}
+      - GOBIZ_WEBHOOK_SECRET=${GOBIZ_WEBHOOK_SECRET}
+      - GOBIZ_EMAIL=${GOBIZ_EMAIL:-}
+      - GOBIZ_PASSWORD=${GOBIZ_PASSWORD:-}
+      - GOBIZ_ACCESS_TOKEN=${GOBIZ_ACCESS_TOKEN:-}
+      - GOBIZ_REFRESH_TOKEN=${GOBIZ_REFRESH_TOKEN:-}
+      - GOBIZ_MERCHANT_ID=${GOBIZ_MERCHANT_ID:-}
+      - GOBIZ_USE_CURL_LOGIN=${GOBIZ_USE_CURL_LOGIN:-auto}
+      - GOBIZ_APP_VERSION=${GOBIZ_APP_VERSION:-}
+      - GOBIZ_SESSION_FILE=/data/gobiz-session.json
+      - PORT=3100
+      # Polling aktif super cepat (4s) + refresh status gateway tiap 20s
+      - POLL_INTERVAL_MS=${POLL_INTERVAL_MS:-4000}
+      - ACTIVE_GATEWAY_REFRESH_MS=${ACTIVE_GATEWAY_REFRESH_MS:-20000}
+      # Jika GOBIZ_AGENT_WAKE_URL aktif di Vercel, set IDLE_MIN_INTERVAL_MS=60000 & IDLE_MAX_INTERVAL_MS=120000 (hemat ~96% kuota!)
+      - IDLE_MIN_INTERVAL_MS=${IDLE_MIN_INTERVAL_MS:-10000}
+      - IDLE_MAX_INTERVAL_MS=${IDLE_MAX_INTERVAL_MS:-60000}
+      - LOOKBACK_BUFFER_MS=${LOOKBACK_BUFFER_MS:-300000}
+    ports:
+      # Bind ke localhost saja agar aman di belakang Reverse Proxy (Caddy/Nginx/Cloudflare Tunnel)
+      - "127.0.0.1:3100:3100"
+    volumes:
+      - gobiz_agent_data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  gobiz_agent_data:

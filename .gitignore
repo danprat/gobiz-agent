@@ -1,0 +1,7 @@
+.env
+.env.*
+!.env.example
+.gobiz-session.json
+.gobiz-session.json.*
+node_modules/
+.DS_Store

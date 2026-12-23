@@ -1,0 +1,14 @@
+{
+  "name": "gobiz-agent",
+  "version": "1.0.0",
+  "description": "Standalone zero-dependency GoBiz QRIS polling mini-agent for QRIS Dinamis Payment Proxy",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node index.mjs",
+    "test:connection": "node test-connection.mjs"
+  }
+}
