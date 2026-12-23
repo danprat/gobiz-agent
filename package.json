@@ -9,6 +9,8 @@
   },
   "scripts": {
     "start": "node index.mjs",
-    "test:connection": "node test-connection.mjs"
+    "login:otp": "node login-otp.mjs",
+    "test:connection": "node test-connection.mjs",
+    "test": "node --test test/*.test.mjs"
   }
 }

@@ -21,9 +21,12 @@ export const DEFAULT_ENV_PATH = path.join(__dirname, ".env");
 export const DEFAULT_SESSION_PATH = path.join(__dirname, ".gobiz-session.json");
 
 export class GoBizAuthError extends Error {
-  constructor(message) {
+  constructor(message, options = {}) {
     super(message);
     this.name = "GoBizAuthError";
+    this.statusCode = Number(options.statusCode) || 401;
+    this.code = options.code ?? null;
+    this.retryAfterSec = options.retryAfterSec ?? null;
   }
 }
 
@@ -63,6 +66,53 @@ export function maskSecret(value) {
   const trimmed = value.trim();
   if (trimmed.length <= 10) return `${trimmed.slice(0, 2)}***`;
   return `${trimmed.slice(0, 6)}...${trimmed.slice(-4)}`;
+}
+
+export function normalizePhoneNumber(rawPhone, rawCountryCode = "+62") {
+  const strippedCode = String(rawCountryCode ?? "").replace(/[\s\-().]/g, "") || "+62";
+  const countryCode = strippedCode.startsWith("+") ? strippedCode : `+${strippedCode}`;
+  if (!/^\+\d{1,4}$/.test(countryCode)) {
+    throw new GoBizAuthError("Format kode negara nomor HP tidak valid.", {
+      statusCode: 400,
+      code: "invalid_phone",
+    });
+  }
+
+  let phoneNumber = String(rawPhone ?? "").replace(/[\s\-().]/g, "");
+  const ccDigits = countryCode.slice(1);
+  if (phoneNumber.startsWith(countryCode)) {
+    phoneNumber = phoneNumber.slice(countryCode.length);
+  } else if (phoneNumber.startsWith(ccDigits) && phoneNumber.length - ccDigits.length >= 8) {
+    phoneNumber = phoneNumber.slice(ccDigits.length);
+  }
+  phoneNumber = phoneNumber.replace(/^0+/, "");
+
+  if (!/^\d{8,15}$/.test(phoneNumber)) {
+    throw new GoBizAuthError("Format nomor HP tidak valid.", {
+      statusCode: 400,
+      code: "invalid_phone",
+    });
+  }
+
+  return { countryCode, phoneNumber };
+}
+
+export function maskPhone(countryCode, phoneNumber) {
+  const cc = cleanStrOrNull(countryCode) ?? "";
+  const digits = String(phoneNumber ?? "").trim();
+  if (!digits) return `${cc}***`;
+  if (digits.length <= 5) return `${cc}${digits.slice(0, 1)}***`;
+  return `${cc}${digits.slice(0, 3)}****${digits.slice(-2)}`;
+}
+
+export function maskEmail(email) {
+  const cleaned = String(email ?? "").trim();
+  const atIdx = cleaned.indexOf("@");
+  if (atIdx <= 0 || atIdx === cleaned.length - 1) return "***";
+  const local = cleaned.slice(0, atIdx);
+  const domain = cleaned.slice(atIdx + 1);
+  const prefix = local.length <= 2 ? local.slice(0, 1) : local.slice(0, 2);
+  return `${prefix}***@${domain}`;
 }
 
 export function buildGoBizHeaders(uniqueId, accessToken = null, extra = {}) {
@@ -205,10 +255,17 @@ function postJsonViaCurl(url, headers, bodyObj, timeoutMs = DEFAULT_TIMEOUT_MS, 
   });
 }
 
-async function postJsonViaFetch(url, headers, bodyObj, timeoutMs = DEFAULT_TIMEOUT_MS, signal = null) {
+async function postJsonViaFetch(
+  url,
+  headers,
+  bodyObj,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  signal = null,
+  fetchImpl = fetch,
+) {
   const timeoutSig = AbortSignal.timeout(timeoutMs);
   const combinedSignal = signal ? AbortSignal.any([timeoutSig, signal]) : timeoutSig;
-  const res = await fetch(url, {
+  const res = await fetchImpl(url, {
     method: "POST",
     headers,
     body: JSON.stringify(bodyObj),
@@ -228,6 +285,15 @@ function cleanStrOrNull(value) {
   if (value === undefined || value === null) return null;
   const s = String(value).trim();
   return s.length > 0 ? s : null;
+}
+
+function extractMerchantList(data) {
+  if (Array.isArray(data)) return data;
+  if (Array.isArray(data?.merchants)) return data.merchants;
+  if (Array.isArray(data?.hits)) return data.hits;
+  if (Array.isArray(data?.hits?.hits)) return data.hits.hits.map((h) => h?._source || h);
+  if (Array.isArray(data?.data)) return data.data;
+  return [];
 }
 
 /**
@@ -307,6 +373,20 @@ export class GoBizClient {
       (options.sessionPath ?? process.env.GOBIZ_SESSION_FILE ?? "").trim() || DEFAULT_SESSION_PATH;
     this.timeoutMs = Number(options.timeoutMs) || DEFAULT_TIMEOUT_MS;
     this.logger = options.logger ?? console;
+    this.otpCooldownMs =
+      options.otpCooldownMs !== undefined
+        ? Math.max(0, Number(options.otpCooldownMs) || 0)
+        : 15_000;
+    this.otpTtlMs =
+      options.otpTtlMs !== undefined
+        ? Math.max(1_000, Number(options.otpTtlMs) || 300_000)
+        : 5 * 60_000;
+    this._postAuthOverride =
+      typeof options.postAuthEndpoint === "function" ? options.postAuthEndpoint : null;
+    this._fetchImpl =
+      typeof options.fetchImpl === "function" ? options.fetchImpl : (...args) => fetch(...args);
+    this._otpChallenges = new Map();
+    this._lastOtpRequestAtMs = 0;
 
     this.accessToken = null;
     this.refreshToken = null;
@@ -319,6 +399,19 @@ export class GoBizClient {
     this.lastAuthAt = null;
     this.lastAuthError = null;
     this._sessionLoaded = false;
+  }
+
+  _pruneExpiredOtpChallenges(nowMs = Date.now()) {
+    for (const [id, entry] of this._otpChallenges.entries()) {
+      if (nowMs >= entry.expiresAtMs) {
+        this._otpChallenges.delete(id);
+      }
+    }
+  }
+
+  getPendingOtpCount() {
+    this._pruneExpiredOtpChallenges();
+    return this._otpChallenges.size;
   }
 
   _recordAuth(state, { method = this.authMethod, event = null, error = null } = {}) {
@@ -339,6 +432,9 @@ export class GoBizClient {
       lastAuthEvent: this.lastAuthEvent,
       lastAuthAt: this.lastAuthAt,
       lastAuthError: this.lastAuthError,
+      hasAccessToken: Boolean(this.accessToken),
+      hasRefreshToken: Boolean(this.refreshToken),
+      pendingOtpChallenges: this.getPendingOtpCount(),
     };
   }
 
@@ -417,12 +513,23 @@ export class GoBizClient {
   }
 
   async _postAuthEndpoint(url, headers, bodyObj, signal = null) {
+    if (this._postAuthOverride) {
+      return this._postAuthOverride(url, headers, bodyObj, signal);
+    }
+
     if (this.useCurlLogin === "true") {
       return postJsonViaCurl(url, headers, bodyObj, this.timeoutMs, signal);
     }
 
     try {
-      const res = await postJsonViaFetch(url, headers, bodyObj, this.timeoutMs, signal);
+      const res = await postJsonViaFetch(
+        url,
+        headers,
+        bodyObj,
+        this.timeoutMs,
+        signal,
+        this._fetchImpl,
+      );
       const needsCurlFallback =
         this.useCurlLogin === "auto" && (res.status === 403 || (res.status >= 500 && !res.data));
       if (!needsCurlFallback) return res;
@@ -460,6 +567,7 @@ export class GoBizClient {
       refreshToken: this.refreshToken,
       expiresAt: this.expiresAt,
       merchantId: this.merchantId,
+      merchantName: this.merchantName,
     });
 
     return {
@@ -561,6 +669,357 @@ export class GoBizClient {
     return persisted;
   }
 
+  async requestOtp({ channel, phone, countryCode = "+62", email, signal = null } = {}) {
+    const explicitChannel = cleanStrOrNull(channel)?.toLowerCase() ?? null;
+    const cleanedEmail = cleanStrOrNull(email);
+    const cleanedPhone = cleanStrOrNull(phone);
+
+    let resolvedChannel = null;
+    if (explicitChannel === "phone" || explicitChannel === "email") {
+      resolvedChannel = explicitChannel;
+    } else if (explicitChannel !== null) {
+      throw new GoBizAuthError("Channel OTP tidak valid. Gunakan 'phone' atau 'email'.", {
+        statusCode: 400,
+        code: "invalid_channel",
+      });
+    } else if (cleanedEmail) {
+      resolvedChannel = "email";
+    } else if (cleanedPhone) {
+      resolvedChannel = "phone";
+    }
+
+    let payload;
+    let target;
+    if (resolvedChannel === "email") {
+      if (!cleanedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanedEmail)) {
+        throw new GoBizAuthError("Format email tidak valid.", {
+          statusCode: 400,
+          code: "invalid_email",
+        });
+      }
+      payload = { email: cleanedEmail, client_id: GOBIZ_CLIENT_ID };
+      target = maskEmail(cleanedEmail);
+    } else if (resolvedChannel === "phone") {
+      const normalized = normalizePhoneNumber(phone, countryCode);
+      payload = {
+        client_id: GOBIZ_CLIENT_ID,
+        phone_number: normalized.phoneNumber,
+        country_code: normalized.countryCode,
+      };
+      target = maskPhone(normalized.countryCode, normalized.phoneNumber);
+    } else {
+      throw new GoBizAuthError("Isi nomor HP (phone) atau email untuk meminta OTP GoBiz.", {
+        statusCode: 400,
+        code: "missing_identifier",
+      });
+    }
+
+    const nowMs = Date.now();
+    if (this.otpCooldownMs > 0 && this._lastOtpRequestAtMs > 0) {
+      const elapsed = nowMs - this._lastOtpRequestAtMs;
+      if (elapsed < this.otpCooldownMs) {
+        const retryAfterSec = Math.ceil((this.otpCooldownMs - elapsed) / 1000);
+        throw new GoBizAuthError(`Tunggu ${retryAfterSec} detik sebelum meminta OTP lagi.`, {
+          statusCode: 429,
+          code: "otp_cooldown",
+          retryAfterSec,
+        });
+      }
+    }
+
+    const uniqueId = crypto.randomUUID();
+    const headers = buildGoBizHeaders(uniqueId);
+    const res = await this._postAuthEndpoint(
+      `${GOBIZ_API_BASE}/goid/login/request`,
+      headers,
+      payload,
+      signal,
+    );
+
+    const otpToken = cleanStrOrNull(res?.data?.data?.otp_token ?? res?.data?.otp_token);
+    if (!res?.ok || res?.data?.errors?.length > 0 || !otpToken) {
+      const statusCode = [400, 401, 403, 429].includes(res?.status) ? res.status : 502;
+      const msg = `Gagal meminta OTP GoBiz (HTTP ${res?.status ?? 0}): ${extractGoBizError(
+        res?.data,
+        "Respons tidak mengandung otp_token",
+      )}`;
+      throw new GoBizAuthError(msg, { statusCode, code: "otp_request_failed" });
+    }
+
+    const createdAtMs = Date.now();
+    this._lastOtpRequestAtMs = createdAtMs;
+
+    const rawExpSec = Number(
+      res.data?.data?.otp_expires_in ??
+        res.data?.otp_expires_in ??
+        res.data?.data?.expires_in ??
+        res.data?.expires_in,
+    );
+    const ttlMs =
+      Number.isFinite(rawExpSec) && rawExpSec > 0
+        ? Math.min(10 * 60_000, Math.max(60_000, rawExpSec * 1000))
+        : this.otpTtlMs;
+    const expiresAtMs = createdAtMs + ttlMs;
+
+    this._pruneExpiredOtpChallenges(createdAtMs);
+    while (this._otpChallenges.size >= 10) {
+      const oldestKey = this._otpChallenges.keys().next().value;
+      if (oldestKey === undefined) break;
+      this._otpChallenges.delete(oldestKey);
+    }
+
+    const challengeId = crypto.randomUUID();
+    this._otpChallenges.set(challengeId, {
+      challengeId,
+      otpToken,
+      uniqueId,
+      channel: resolvedChannel,
+      target,
+      createdAtMs,
+      expiresAtMs,
+      attempts: 0,
+    });
+
+    const otpLength = Number(res.data?.data?.otp_length ?? res.data?.otp_length) || null;
+    const deliveryChannel =
+      cleanStrOrNull(
+        res.data?.data?.channel ?? res.data?.data?.otp_channel ?? res.data?.channel,
+      ) ?? (resolvedChannel === "email" ? "email" : "whatsapp_or_sms");
+
+    this.logger.info?.(
+      `[GoBiz] OTP diminta via ${resolvedChannel} ke ${target} (delivery=${deliveryChannel}).`,
+    );
+
+    return {
+      challengeId,
+      channel: resolvedChannel,
+      target,
+      expiresAt: new Date(expiresAtMs).toISOString(),
+      otpLength,
+      deliveryChannel,
+    };
+  }
+
+  async verifyOtp({ challengeId, otp, signal = null } = {}) {
+    const otpCode = String(otp ?? "").trim();
+    if (!/^\d{4,8}$/.test(otpCode)) {
+      throw new GoBizAuthError("Format kode OTP tidak valid (harus 4-8 digit angka).", {
+        statusCode: 400,
+        code: "invalid_otp",
+      });
+    }
+
+    this._pruneExpiredOtpChallenges();
+    const cleanedChallengeId = cleanStrOrNull(challengeId);
+    let challenge = null;
+    if (cleanedChallengeId) {
+      challenge = this._otpChallenges.get(cleanedChallengeId) ?? null;
+    } else if (this._otpChallenges.size === 1) {
+      challenge = this._otpChallenges.values().next().value ?? null;
+    } else if (this._otpChallenges.size > 1) {
+      throw new GoBizAuthError(
+        "Ada lebih dari satu permintaan OTP aktif. Sertakan challengeId.",
+        { statusCode: 400, code: "challenge_id_required" },
+      );
+    }
+
+    if (!challenge) {
+      throw new GoBizAuthError(
+        "Sesi OTP tidak ditemukan atau sudah kedaluwarsa. Minta OTP baru.",
+        { statusCode: 400, code: "otp_expired" },
+      );
+    }
+
+    challenge.attempts += 1;
+    if (challenge.attempts > 5) {
+      this._otpChallenges.delete(challenge.challengeId);
+      throw new GoBizAuthError("Batas percobaan verifikasi OTP terlampaui. Minta OTP baru.", {
+        statusCode: 429,
+        code: "otp_max_attempts",
+      });
+    }
+
+    const tokenRes = await this._postAuthEndpoint(
+      `${GOBIZ_API_BASE}/goid/token`,
+      buildGoBizHeaders(challenge.uniqueId),
+      {
+        client_id: GOBIZ_CLIENT_ID,
+        grant_type: "otp",
+        data: { otp: otpCode, otp_token: challenge.otpToken },
+      },
+      signal,
+    );
+
+    if (!tokenRes?.ok || tokenRes?.data?.errors?.length > 0 || !tokenRes?.data?.access_token) {
+      if (challenge.attempts >= 5) {
+        this._otpChallenges.delete(challenge.challengeId);
+      }
+      const statusCode = [400, 401, 403, 429].includes(tokenRes?.status) ? tokenRes.status : 502;
+      const msg = `Verifikasi OTP GoBiz gagal (HTTP ${tokenRes?.status ?? 0}): ${extractGoBizError(
+        tokenRes?.data,
+        "Kode OTP salah atau kedaluwarsa",
+      )}`;
+      const hasValidSession = Boolean(this.accessToken && !this.isTokenNearExpiry());
+      if (!hasValidSession) {
+        this._recordAuth("auth_error", {
+          method: `otp_${challenge.channel}`,
+          event: "auth_error",
+          error: msg,
+        });
+      }
+      throw new GoBizAuthError(msg, { statusCode, code: "otp_verify_failed" });
+    }
+
+    this._otpChallenges.delete(challenge.challengeId);
+    this.merchantId = this.envMerchantId || null;
+    this.merchantName = null;
+    this._sessionLoaded = true;
+
+    await this._persistAuthResult(tokenRes.data);
+    this._recordAuth("authenticated", {
+      method: `otp_${challenge.channel}`,
+      event: "otp_login_success",
+      error: null,
+    });
+    this.logger.info?.(
+      `[GoBiz] Login OTP berhasil via ${challenge.channel} (${challenge.target}).`,
+    );
+
+    let merchantWarning = null;
+    try {
+      await this.ensureMerchantId();
+    } catch (err) {
+      merchantWarning = err?.message || "Gagal mendeteksi merchant GoBiz.";
+      this.logger.warn?.(`[GoBiz] Peringatan deteksi merchant pasca-OTP: ${merchantWarning}`);
+    }
+
+    return {
+      ...this.getAuthSnapshot(),
+      ...(merchantWarning ? { merchantWarning } : {}),
+    };
+  }
+
+  async importSessionTokens({
+    accessToken,
+    refreshToken = null,
+    expiresAt = null,
+    merchantId = null,
+    verify = true,
+    signal = null,
+  } = {}) {
+    const cleanedAccessToken = cleanStrOrNull(accessToken);
+    if (!cleanedAccessToken) {
+      throw new GoBizAuthError("accessToken wajib diisi untuk impor sesi GoBiz.", {
+        statusCode: 400,
+        code: "missing_access_token",
+      });
+    }
+
+    const cleanedRefreshToken = cleanStrOrNull(refreshToken);
+    const cleanedExpiresAt = parseIsoOrNull(expiresAt);
+    let resolvedMerchantId = cleanStrOrNull(merchantId) || this.envMerchantId || null;
+    let resolvedMerchantName = null;
+
+    if (verify !== false) {
+      const timeoutSig = AbortSignal.timeout(this.timeoutMs);
+      const combinedSignal = signal ? AbortSignal.any([timeoutSig, signal]) : timeoutSig;
+      const res = await this._fetchImpl(`${GOBIZ_API_BASE}/v1/merchants/search`, {
+        method: "POST",
+        headers: buildGoBizHeaders(crypto.randomUUID(), cleanedAccessToken),
+        body: JSON.stringify({ from: 0, to: 1, _source: ["id", "merchant_name"] }),
+        signal: combinedSignal,
+      });
+      const rawBody = await res.text();
+      const data = parseJsonSafe(rawBody);
+      if (!res.ok) {
+        throw new GoBizAuthError(
+          `Token sesi GoBiz tidak valid (HTTP ${res.status}): ${extractGoBizError(data, res.statusText)}`,
+          {
+            statusCode: res.status === 401 ? 401 : 400,
+            code: "invalid_token",
+          },
+        );
+      }
+
+      const first = extractMerchantList(data)[0];
+      if (first) {
+        const id = cleanStrOrNull(first?.id ?? first?.merchant_id);
+        const name = cleanStrOrNull(first?.merchant_name ?? first?.name);
+        if (!resolvedMerchantId && id) resolvedMerchantId = id;
+        if (name) resolvedMerchantName = name;
+      }
+    }
+
+    this.accessToken = cleanedAccessToken;
+    this.refreshToken = cleanedRefreshToken;
+    this.expiresAt = cleanedExpiresAt;
+    this.merchantId = resolvedMerchantId;
+    this.merchantName = resolvedMerchantName;
+    this._sessionLoaded = true;
+
+    await this.writeSessionPatch({
+      accessToken: this.accessToken,
+      refreshToken: this.refreshToken,
+      expiresAt: this.expiresAt,
+      merchantId: this.merchantId,
+      merchantName: this.merchantName,
+    });
+
+    this._recordAuth("authenticated", {
+      method: "manual_token",
+      event: "token_imported",
+      error: null,
+    });
+    this.logger.info?.(
+      `[GoBiz] Token sesi berhasil diimpor${this.merchantId ? ` (merchantId=${this.merchantId})` : ""}.`,
+    );
+    return this.getAuthSnapshot();
+  }
+
+  async clearSession({ revokeRemote = false, signal = null } = {}) {
+    await this.loadSession();
+
+    if (revokeRemote && this.accessToken) {
+      try {
+        const timeoutSig = AbortSignal.timeout(this.timeoutMs);
+        const combinedSignal = signal ? AbortSignal.any([timeoutSig, signal]) : timeoutSig;
+        await this._fetchImpl(`${GOBIZ_API_BASE}/goid/token`, {
+          method: "DELETE",
+          headers: buildGoBizHeaders(crypto.randomUUID(), this.accessToken),
+          body: JSON.stringify({ client_id: GOBIZ_CLIENT_ID }),
+          signal: combinedSignal,
+        });
+      } catch (err) {
+        this.logger.warn?.(
+          `[GoBiz] Best-effort revoke sesi gagal: ${err?.message || "network_error"}`,
+        );
+      }
+    }
+
+    this.accessToken = null;
+    this.refreshToken = null;
+    this.expiresAt = null;
+    this.merchantId = this.envMerchantId || null;
+    this.merchantName = null;
+    this._otpChallenges.clear();
+
+    await this.writeSessionPatch({
+      accessToken: null,
+      refreshToken: null,
+      expiresAt: null,
+      merchantId: this.merchantId,
+      merchantName: null,
+    });
+
+    this._recordAuth("logged_out", {
+      method: null,
+      event: "manual_logout",
+      error: null,
+    });
+    this.logger.info?.("[GoBiz] Sesi GoBiz dibersihkan (manual_logout).");
+    return this.getAuthSnapshot();
+  }
+
   async ensureAuthenticated({ forceRefresh = false, signal = null } = {}) {
     await this.loadSession();
 
@@ -594,12 +1053,12 @@ export class GoBizClient {
       const t = AbortSignal.timeout(this.timeoutMs);
       return signal ? AbortSignal.any([t, signal]) : t;
     };
-    let res = await fetch(url, { ...initFactory(this.accessToken), signal: buildSignal() });
+    let res = await this._fetchImpl(url, { ...initFactory(this.accessToken), signal: buildSignal() });
     if (res.status === 401) {
       this.logger.warn?.("[GoBiz] HTTP 401 diterima, menyegarkan sesi GoBiz...");
       this.accessToken = null;
       await this.ensureAuthenticated({ forceRefresh: true, signal });
-      res = await fetch(url, { ...initFactory(this.accessToken), signal: buildSignal() });
+      res = await this._fetchImpl(url, { ...initFactory(this.accessToken), signal: buildSignal() });
       if (res.status === 401) {
         const msg = "GoBiz mengembalikan HTTP 401 (sesi berakhir / ke-logout).";
         this._recordAuth("logged_out", { event: "logged_out", error: msg });
@@ -623,20 +1082,7 @@ export class GoBizClient {
       );
     }
 
-    let list = [];
-    if (Array.isArray(data)) {
-      list = data;
-    } else if (Array.isArray(data?.merchants)) {
-      list = data.merchants;
-    } else if (Array.isArray(data?.hits)) {
-      list = data.hits;
-    } else if (Array.isArray(data?.hits?.hits)) {
-      list = data.hits.hits.map((h) => h?._source || h);
-    } else if (Array.isArray(data?.data)) {
-      list = data.data;
-    }
-
-    return list
+    return extractMerchantList(data)
       .map((m) => ({
         id: cleanStrOrNull(m?.id ?? m?.merchant_id),
         merchantName: cleanStrOrNull(m?.merchant_name ?? m?.name) ?? "Tidak diketahui",
@@ -678,14 +1124,7 @@ export class GoBizClient {
       );
     }
 
-    let list = [];
-    if (Array.isArray(data)) list = data;
-    else if (Array.isArray(data?.merchants)) list = data.merchants;
-    else if (Array.isArray(data?.hits)) list = data.hits;
-    else if (Array.isArray(data?.hits?.hits)) list = data.hits.hits.map((h) => h?._source || h);
-    else if (Array.isArray(data?.data)) list = data.data;
-
-    const first = list[0];
+    const first = extractMerchantList(data)[0];
     if (first) {
       const id = cleanStrOrNull(first?.id ?? first?.merchant_id);
       const name = cleanStrOrNull(first?.merchant_name ?? first?.name);

@@ -1,29 +1,10 @@
 import crypto from "node:crypto";
 import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { GoBizAuthError, GoBizClient, hmacSha256Hex, loadDotEnv } from "./gobiz-client.mjs";
 
-loadDotEnv();
-
-const GATEWAY_BASE_URL = (process.env.GATEWAY_BASE_URL ?? "").trim().replace(/\/+$/, "");
-const GOBIZ_WEBHOOK_SECRET = (process.env.GOBIZ_WEBHOOK_SECRET ?? "").trim();
-
-const IDLE_MIN_INTERVAL_MS = Math.max(
-  3_000,
-  Number(process.env.IDLE_MIN_INTERVAL_MS || process.env.IDLE_CHECK_INTERVAL_MS) || 10_000,
-);
-const IDLE_MAX_INTERVAL_MS = Math.max(
-  IDLE_MIN_INTERVAL_MS,
-  Number(process.env.IDLE_MAX_INTERVAL_MS) || 60_000,
-);
-const POLL_INTERVAL_MS = Math.max(2_500, Number(process.env.POLL_INTERVAL_MS) || 4_000);
-const ACTIVE_GATEWAY_REFRESH_MS = Math.max(
-  5_000,
-  Number(process.env.ACTIVE_GATEWAY_REFRESH_MS) || 20_000,
-);
-const LOOKBACK_BUFFER_MS = Math.max(30_000, Number(process.env.LOOKBACK_BUFFER_MS) || 300_000);
-const AGENT_PORT = Number(process.env.AGENT_PORT ?? process.env.PORT) || 3100;
-const AGENT_HOST = (process.env.AGENT_HOST ?? "0.0.0.0").trim() || "0.0.0.0";
-
+const DEFAULT_IDLE_MAX_INTERVAL_MS = 60_000;
 const MAX_BACKOFF_MS = 60_000;
 const AUTH_BACKOFF_STEPS_MS = [5 * 60_000, 15 * 60_000, 30 * 60_000];
 const MAX_BATCH_SIZE = 15;
@@ -45,19 +26,21 @@ const logger = {
   error: (msg) => formatLog("error", msg),
 };
 
-if (!GATEWAY_BASE_URL) {
-  logger.error("FATAL: GATEWAY_BASE_URL wajib diisi (env atau file .env).");
-  process.exit(1);
-}
-if (!GOBIZ_WEBHOOK_SECRET) {
-  logger.error("FATAL: GOBIZ_WEBHOOK_SECRET wajib diisi (env atau file .env).");
-  process.exit(1);
-}
+// Runtime config & state (populated only when executed as main module)
+let GATEWAY_BASE_URL = "";
+let GOBIZ_WEBHOOK_SECRET = "";
+let IDLE_MIN_INTERVAL_MS = 10_000;
+let IDLE_MAX_INTERVAL_MS = DEFAULT_IDLE_MAX_INTERVAL_MS;
+let POLL_INTERVAL_MS = 4_000;
+let ACTIVE_GATEWAY_REFRESH_MS = 20_000;
+let LOOKBACK_BUFFER_MS = 300_000;
+let AGENT_PORT = 3100;
+let AGENT_HOST = "0.0.0.0";
 
-const webhookEndpoint = `${GATEWAY_BASE_URL}/api/webhooks/gobiz`;
-const client = new GoBizClient({ logger });
-const startedAtMs = Date.now();
-const shutdownAbort = new AbortController();
+let webhookEndpoint = "";
+let client = null;
+let startedAtMs = 0;
+let shutdownAbort = null;
 
 let shuttingDown = false;
 let timerHandle = null;
@@ -86,6 +69,7 @@ let seenDirty = false;
 const unmatchedAttempts = new Map();
 
 function constantTimeEquals(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
   const bufA = Buffer.from(a, "utf8");
   const bufB = Buffer.from(b, "utf8");
   if (bufA.length !== bufB.length || bufA.length === 0) return false;
@@ -469,130 +453,368 @@ function sendJson(res, status, payload) {
   res.end(JSON.stringify(payload));
 }
 
-const server = http.createServer(async (req, res) => {
-  const urlPath = (req.url ?? "/").split("?")[0];
+function isJsonObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
 
-  if (req.method === "GET" && (urlPath === "/healthz" || urlPath === "/health")) {
-    const staleLimitMs = Math.max(180_000, IDLE_MAX_INTERVAL_MS * 3);
-    const startupGrace = Date.now() - startedAtMs < 60_000;
-    const isStale = lastSuccessAtMs > 0 && Date.now() - lastSuccessAtMs > staleLimitMs;
-    const ok = consecutiveAuthErrors < 3 && (startupGrace || (!isStale && lastSuccessAtMs > 0));
-    sendJson(res, ok ? 200 : 503, {
-      ok,
-      mode: gatewayState.active ? "active" : "idle",
-      pendingCount: gatewayState.pendingCount,
-      lastSuccessAt: lastSuccessAtMs > 0 ? new Date(lastSuccessAtMs).toISOString() : null,
-      consecutiveErrors,
-      consecutiveAuthErrors,
-      uptimeSec: Math.floor((Date.now() - startedAtMs) / 1000),
-    });
-    return;
+function sanitizeErrorMessage(err, sensitiveValues = []) {
+  let message = err instanceof Error ? err.message : String(err);
+  for (const raw of sensitiveValues) {
+    if (raw === undefined || raw === null) continue;
+    const secret = String(raw).trim();
+    if (!secret) continue;
+    if (secret.length >= 6) {
+      message = message.split(secret).join("[REDACTED]");
+    } else if (/^\d{4,8}$/.test(secret)) {
+      message = message.replace(new RegExp(`\\b${secret}\\b`, "g"), "[REDACTED]");
+    }
   }
+  return message;
+}
 
-  if (req.method === "GET" && urlPath === "/status") {
+function sendAuthError(
+  res,
+  err,
+  { fallbackCode = null, includeRetryAfter = false, webhookSecret = "", sensitiveValues = [] } = {},
+) {
+  const isAuthErr = err instanceof GoBizAuthError;
+  const status = isAuthErr ? err.statusCode || 401 : 502;
+  const payload = {
+    ok: false,
+    error: sanitizeErrorMessage(err, [webhookSecret, ...sensitiveValues]),
+  };
+  if (isAuthErr) {
+    payload.code = err.code ?? fallbackCode;
+    if (includeRetryAfter && err.retryAfterSec) {
+      payload.retryAfterSec = err.retryAfterSec;
+    }
+  } else if (fallbackCode !== null) {
+    payload.code = fallbackCode;
+  }
+  sendJson(res, status, payload);
+}
+
+export function createRequestHandler({
+  client: activeClient,
+  webhookSecret,
+  getState,
+  onAuthSuccess,
+  onWake,
+  shutdownSignal = null,
+  logger: log = console,
+} = {}) {
+  const defaultStartedAtMs = Date.now();
+
+  const readState = () => {
+    const raw = typeof getState === "function" ? (getState() ?? {}) : {};
+    return {
+      active: Boolean(raw.active),
+      pendingCount: Number(raw.pendingCount) || 0,
+      lastSuccessAtMs: Number(raw.lastSuccessAtMs) || 0,
+      consecutiveErrors: Number(raw.consecutiveErrors) || 0,
+      consecutiveAuthErrors: Number(raw.consecutiveAuthErrors) || 0,
+      startedAtMs: Number(raw.startedAtMs) || defaultStartedAtMs,
+      idleMaxIntervalMs: Number(raw.idleMaxIntervalMs) || DEFAULT_IDLE_MAX_INTERVAL_MS,
+    };
+  };
+
+  const isAuthorized = (req) => {
     const provided = extractRequestSecret(req);
-    if (!provided || !constantTimeEquals(provided, GOBIZ_WEBHOOK_SECRET)) {
-      sendJson(res, 401, { ok: false, error: "Unauthorized" });
+    return Boolean(provided) && constantTimeEquals(provided, webhookSecret);
+  };
+
+  return async (req, res) => {
+    const urlPath = (req.url ?? "/").split("?")[0];
+
+    if (req.method === "GET" && (urlPath === "/healthz" || urlPath === "/health")) {
+      const state = readState();
+      const staleLimitMs = Math.max(180_000, state.idleMaxIntervalMs * 3);
+      const startupGrace = Date.now() - state.startedAtMs < 60_000;
+      const isStale = state.lastSuccessAtMs > 0 && Date.now() - state.lastSuccessAtMs > staleLimitMs;
+      const ok = state.consecutiveAuthErrors < 3 && (startupGrace || (!isStale && state.lastSuccessAtMs > 0));
+      sendJson(res, ok ? 200 : 503, {
+        ok,
+        mode: state.active ? "active" : "idle",
+        pendingCount: state.pendingCount,
+        lastSuccessAt: state.lastSuccessAtMs > 0 ? new Date(state.lastSuccessAtMs).toISOString() : null,
+        consecutiveErrors: state.consecutiveErrors,
+        consecutiveAuthErrors: state.consecutiveAuthErrors,
+        uptimeSec: Math.floor((Date.now() - state.startedAtMs) / 1000),
+      });
       return;
     }
 
-    const reqUrl = new URL(req.url ?? "/status", "http://127.0.0.1");
-    const verifyParam = (reqUrl.searchParams.get("verify") ?? "").trim().toLowerCase();
-    const shouldVerify = verifyParam === "1" || verifyParam === "true";
-    let verifiedLive = false;
+    if (req.method === "GET" && urlPath === "/status") {
+      if (!isAuthorized(req)) {
+        sendJson(res, 401, { ok: false, error: "Unauthorized" });
+        return;
+      }
 
-    if (shouldVerify) {
-      try {
-        await client.verifySessionLive(shutdownAbort.signal);
-        verifiedLive = true;
-      } catch (err) {
-        if (!client.lastAuthError) {
-          client._recordAuth("auth_error", {
-            event: "auth_error",
-            error: err instanceof Error ? err.message : String(err),
+      const reqUrl = new URL(req.url ?? "/status", "http://127.0.0.1");
+      const verifyParam = (reqUrl.searchParams.get("verify") ?? "").trim().toLowerCase();
+      const shouldVerify = verifyParam === "1" || verifyParam === "true";
+      let verifiedLive = false;
+
+      if (shouldVerify) {
+        try {
+          await activeClient.verifySessionLive(shutdownSignal);
+          verifiedLive = true;
+        } catch (err) {
+          if (!activeClient.lastAuthError) {
+            activeClient._recordAuth?.("auth_error", {
+              event: "auth_error",
+              error: sanitizeErrorMessage(err, [webhookSecret]),
+            });
+          }
+        }
+      }
+
+      const state = readState();
+      sendJson(res, 200, {
+        ok: true,
+        agentOnline: true,
+        verifiedLive,
+        ...activeClient.getAuthSnapshot(),
+        mode: state.active ? "active" : "idle",
+        pendingCount: state.pendingCount,
+        consecutiveErrors: state.consecutiveErrors,
+        consecutiveAuthErrors: state.consecutiveAuthErrors,
+        lastGatewaySyncAt: state.lastSuccessAtMs > 0 ? new Date(state.lastSuccessAtMs).toISOString() : null,
+        uptimeSec: Math.floor((Date.now() - state.startedAtMs) / 1000),
+      });
+      return;
+    }
+
+    if (req.method === "POST" && urlPath === "/wake") {
+      if (!isAuthorized(req)) {
+        sendJson(res, 401, { ok: false, error: "Unauthorized" });
+        return;
+      }
+
+      const body = await readJsonBody(req);
+      onWake?.({ totalAmount: body?.totalAmount, createdAt: body?.createdAt });
+      sendJson(res, 200, { ok: true, woken: true });
+      return;
+    }
+
+    if (urlPath.startsWith("/auth/")) {
+      if (!isAuthorized(req)) {
+        sendJson(res, 401, { ok: false, error: "Unauthorized" });
+        return;
+      }
+
+      if (req.method === "POST" && urlPath === "/auth/otp/request") {
+        const body = await readJsonBody(req);
+        if (!isJsonObject(body)) {
+          sendJson(res, 400, { ok: false, error: "Body JSON tidak valid." });
+          return;
+        }
+        try {
+          const result = await activeClient.requestOtp({
+            channel: body.channel,
+            phone: body.phone,
+            countryCode: body.countryCode,
+            email: body.email,
+            signal: shutdownSignal,
+          });
+          sendJson(res, 200, { ok: true, ...result });
+        } catch (err) {
+          sendAuthError(res, err, { includeRetryAfter: true, webhookSecret });
+        }
+        return;
+      }
+
+      if (req.method === "POST" && urlPath === "/auth/otp/verify") {
+        const body = await readJsonBody(req);
+        if (!isJsonObject(body)) {
+          sendJson(res, 400, { ok: false, error: "Body JSON tidak valid." });
+          return;
+        }
+        try {
+          const snapshot = await activeClient.verifyOtp({
+            challengeId: body.challengeId,
+            otp: body.otp,
+            signal: shutdownSignal,
+          });
+          onAuthSuccess?.("otp_login_success");
+          log?.info?.(`Login OTP GoBiz berhasil (merchantId=${snapshot?.merchantId ?? "-"}).`);
+          sendJson(res, 200, { ok: true, authenticated: true, ...snapshot });
+        } catch (err) {
+          sendAuthError(res, err, {
+            fallbackCode: "otp_verify_error",
+            webhookSecret,
+            sensitiveValues: [body.otp],
           });
         }
+        return;
+      }
+
+      if (req.method === "POST" && urlPath === "/auth/session") {
+        const body = await readJsonBody(req, 32 * 1024);
+        if (!isJsonObject(body)) {
+          sendJson(res, 400, { ok: false, error: "Body JSON tidak valid." });
+          return;
+        }
+        try {
+          const snapshot = await activeClient.importSessionTokens({
+            accessToken: body.accessToken,
+            refreshToken: body.refreshToken,
+            expiresAt: body.expiresAt,
+            merchantId: body.merchantId,
+            verify: body.verify !== false,
+            signal: shutdownSignal,
+          });
+          onAuthSuccess?.("token_imported");
+          log?.info?.(`Session token GoBiz berhasil diimpor (merchantId=${snapshot?.merchantId ?? "-"}).`);
+          sendJson(res, 200, { ok: true, authenticated: true, ...snapshot });
+        } catch (err) {
+          sendAuthError(res, err, {
+            fallbackCode: "session_import_error",
+            webhookSecret,
+            sensitiveValues: [body.accessToken, body.refreshToken],
+          });
+        }
+        return;
+      }
+
+      if (req.method === "POST" && urlPath === "/auth/logout") {
+        const body = (await readJsonBody(req)) ?? {};
+        try {
+          const snapshot = await activeClient.clearSession({
+            revokeRemote: Boolean(body?.revokeRemote),
+            signal: shutdownSignal,
+          });
+          log?.info?.("Sesi GoBiz dibersihkan via /auth/logout.");
+          sendJson(res, 200, { ok: true, ...snapshot });
+        } catch (err) {
+          sendJson(res, 502, { ok: false, error: sanitizeErrorMessage(err, [webhookSecret]) });
+        }
+        return;
       }
     }
 
-    sendJson(res, 200, {
-      ok: true,
-      agentOnline: true,
-      verifiedLive,
-      ...client.getAuthSnapshot(),
-      mode: gatewayState.active ? "active" : "idle",
+    sendJson(res, 404, { ok: false, error: "Not found" });
+  };
+}
+
+async function startAgent() {
+  loadDotEnv();
+
+  GATEWAY_BASE_URL = (process.env.GATEWAY_BASE_URL ?? "").trim().replace(/\/+$/, "");
+  GOBIZ_WEBHOOK_SECRET = (process.env.GOBIZ_WEBHOOK_SECRET ?? "").trim();
+
+  IDLE_MIN_INTERVAL_MS = Math.max(
+    3_000,
+    Number(process.env.IDLE_MIN_INTERVAL_MS || process.env.IDLE_CHECK_INTERVAL_MS) || 10_000,
+  );
+  IDLE_MAX_INTERVAL_MS = Math.max(
+    IDLE_MIN_INTERVAL_MS,
+    Number(process.env.IDLE_MAX_INTERVAL_MS) || DEFAULT_IDLE_MAX_INTERVAL_MS,
+  );
+  POLL_INTERVAL_MS = Math.max(2_500, Number(process.env.POLL_INTERVAL_MS) || 4_000);
+  ACTIVE_GATEWAY_REFRESH_MS = Math.max(
+    5_000,
+    Number(process.env.ACTIVE_GATEWAY_REFRESH_MS) || 20_000,
+  );
+  LOOKBACK_BUFFER_MS = Math.max(30_000, Number(process.env.LOOKBACK_BUFFER_MS) || 300_000);
+  AGENT_PORT = Number(process.env.AGENT_PORT ?? process.env.PORT) || 3100;
+  AGENT_HOST = (process.env.AGENT_HOST ?? "0.0.0.0").trim() || "0.0.0.0";
+
+  if (!GATEWAY_BASE_URL) {
+    logger.error("FATAL: GATEWAY_BASE_URL wajib diisi (env atau file .env).");
+    process.exit(1);
+  }
+  if (!GOBIZ_WEBHOOK_SECRET) {
+    logger.error("FATAL: GOBIZ_WEBHOOK_SECRET wajib diisi (env atau file .env).");
+    process.exit(1);
+  }
+
+  webhookEndpoint = `${GATEWAY_BASE_URL}/api/webhooks/gobiz`;
+  client = new GoBizClient({ logger });
+  startedAtMs = Date.now();
+  shutdownAbort = new AbortController();
+
+  const requestHandler = createRequestHandler({
+    client,
+    webhookSecret: GOBIZ_WEBHOOK_SECRET,
+    getState: () => ({
+      active: gatewayState.active,
       pendingCount: gatewayState.pendingCount,
+      lastSuccessAtMs,
       consecutiveErrors,
       consecutiveAuthErrors,
-      lastGatewaySyncAt: lastSuccessAtMs > 0 ? new Date(lastSuccessAtMs).toISOString() : null,
-      uptimeSec: Math.floor((Date.now() - startedAtMs) / 1000),
-    });
-    return;
+      startedAtMs,
+      idleMaxIntervalMs: IDLE_MAX_INTERVAL_MS,
+    }),
+    onAuthSuccess: (reason) => {
+      consecutiveAuthErrors = 0;
+      consecutiveErrors = 0;
+      if (gatewayState.active) {
+        requestImmediateTick(reason);
+      }
+    },
+    onWake: ({ totalAmount, createdAt } = {}) => {
+      const amount = Number(totalAmount);
+      if (Number.isSafeInteger(amount) && amount > 0) {
+        gatewayState.amounts.add(amount);
+      }
+      if (createdAt && !gatewayState.oldestCreatedAt) {
+        gatewayState.oldestCreatedAt = String(createdAt);
+      }
+      gatewayState.active = true;
+      if (gatewayState.pendingCount < 1) {
+        gatewayState.pendingCount = 1;
+      }
+      requestImmediateTick(amount > 0 ? `order Rp ${amount}` : "manual");
+    },
+    shutdownSignal: shutdownAbort.signal,
+    logger,
+  });
+
+  const server = http.createServer(requestHandler);
+
+  async function shutdown(signal) {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    logger.info(`Menerima sinyal ${signal}, menghentikan agent secara bersih...`);
+    if (timerHandle) {
+      clearTimeout(timerHandle);
+      timerHandle = null;
+    }
+    shutdownAbort.abort();
+    server.close();
+    if (inFlightPromise) {
+      await Promise.race([inFlightPromise, new Promise((r) => setTimeout(r, 3_000))]);
+    }
+    await flushSeenIds();
+    logger.info("Agent berhenti.");
+    process.exit(0);
   }
 
-  if (req.method === "POST" && urlPath === "/wake") {
-    const provided = extractRequestSecret(req);
-    if (!provided || !constantTimeEquals(provided, GOBIZ_WEBHOOK_SECRET)) {
-      sendJson(res, 401, { ok: false, error: "Unauthorized" });
-      return;
-    }
+  process.on("SIGINT", () => void shutdown("SIGINT"));
+  process.on("SIGTERM", () => void shutdown("SIGTERM"));
 
-    const body = await readJsonBody(req);
-    const amount = Number(body?.totalAmount);
-    if (Number.isSafeInteger(amount) && amount > 0) {
-      gatewayState.amounts.add(amount);
-    }
-    if (body?.createdAt && !gatewayState.oldestCreatedAt) {
-      gatewayState.oldestCreatedAt = String(body.createdAt);
-    }
-    gatewayState.active = true;
-    if (gatewayState.pendingCount < 1) {
-      gatewayState.pendingCount = 1;
-    }
+  await loadSeenIds();
+  server.listen(AGENT_PORT, AGENT_HOST, () => {
+    logger.info(
+      `HTTP /healthz, /status, /wake, /auth/otp/*, /auth/session & /auth/logout listening di http://${AGENT_HOST}:${AGENT_PORT} | gateway=${GATEWAY_BASE_URL} | poll=${POLL_INTERVAL_MS}ms | idle=${IDLE_MIN_INTERVAL_MS}..${IDLE_MAX_INTERVAL_MS}ms | seenCache=${seenIds.size}`,
+    );
+  });
 
-    sendJson(res, 200, { ok: true, woken: true });
-    requestImmediateTick(amount > 0 ? `order Rp ${amount}` : "manual");
-    return;
+  // Pre-warm GoBiz session on startup so first customer payment detects faster
+  try {
+    await client.ensureAuthenticated({ signal: shutdownAbort.signal });
+    await client.ensureMerchantId();
+    logger.info(`Pre-warm GoBiz OK (merchantId=${client.merchantId}).`);
+  } catch (err) {
+    logger.warn(`Pre-warm GoBiz belum berhasil (${err.message}); akan dicoba ulang saat ada transaksi aktif.`);
   }
 
-  sendJson(res, 404, { ok: false, error: "Not found" });
-});
-
-async function shutdown(signal) {
-  if (shuttingDown) return;
-  shuttingDown = true;
-  logger.info(`Menerima sinyal ${signal}, menghentikan agent secara bersih...`);
-  if (timerHandle) {
-    clearTimeout(timerHandle);
-    timerHandle = null;
-  }
-  shutdownAbort.abort();
-  server.close();
-  if (inFlightPromise) {
-    await Promise.race([inFlightPromise, new Promise((r) => setTimeout(r, 3_000))]);
-  }
-  await flushSeenIds();
-  logger.info("Agent berhenti.");
-  process.exit(0);
+  void tick();
 }
 
-process.on("SIGINT", () => void shutdown("SIGINT"));
-process.on("SIGTERM", () => void shutdown("SIGTERM"));
-
-await loadSeenIds();
-server.listen(AGENT_PORT, AGENT_HOST, () => {
-  logger.info(
-    `HTTP /healthz, /status & /wake listening di http://${AGENT_HOST}:${AGENT_PORT} | gateway=${GATEWAY_BASE_URL} | poll=${POLL_INTERVAL_MS}ms | idle=${IDLE_MIN_INTERVAL_MS}..${IDLE_MAX_INTERVAL_MS}ms | seenCache=${seenIds.size}`,
-  );
-});
-
-// Pre-warm GoBiz session on startup so first customer payment detects faster
-try {
-  await client.ensureAuthenticated({ signal: shutdownAbort.signal });
-  await client.ensureMerchantId();
-  logger.info(`Pre-warm GoBiz OK (merchantId=${client.merchantId}).`);
-} catch (err) {
-  logger.warn(`Pre-warm GoBiz belum berhasil (${err.message}); akan dicoba ulang saat ada transaksi aktif.`);
+const isMainModule =
+  Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMainModule) {
+  await startAgent();
 }
-
-void tick();

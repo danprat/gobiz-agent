@@ -7,7 +7,7 @@ RUN apk add --no-cache curl && \
 
 WORKDIR /app
 
-COPY --chown=node:node package.json gobiz-client.mjs index.mjs test-connection.mjs ./
+COPY --chown=node:node package.json gobiz-client.mjs index.mjs test-connection.mjs login-otp.mjs ./
 
 ENV NODE_ENV=production \
     NODE_OPTIONS="--max-old-space-size=64 --dns-result-order=ipv4first" \
