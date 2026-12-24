@@ -13,6 +13,7 @@ const MAX_UNMATCHED_RETRIES = 2;
 const GATEWAY_GET_TIMEOUT_MS = 10_000;
 const GATEWAY_POST_TIMEOUT_MS = 25_000;
 const CLOCK_SKEW_WARN_INTERVAL_MS = 30 * 60_000;
+const SESSION_KEEPALIVE_INTERVAL_MS = 6 * 60 * 60_000;
 
 function formatLog(level, message) {
   const ts = new Date().toISOString();
@@ -54,6 +55,7 @@ let consecutiveErrors = 0;
 let consecutiveAuthErrors = 0;
 let lastSuccessAtMs = 0;
 let lastClockWarnAtMs = 0;
+let lastSessionKeepaliveAtMs = 0;
 
 // Cached gateway active-window state (kept fresh by GET or piggybacked POST response)
 let gatewayState = {
@@ -253,6 +255,27 @@ function requestImmediateTick(reason = "wake") {
   void tick();
 }
 
+async function maybeKeepaliveSession() {
+  if (!client || shuttingDown) return;
+  const nowMs = Date.now();
+  if (lastSessionKeepaliveAtMs && nowMs - lastSessionKeepaliveAtMs < SESSION_KEEPALIVE_INTERVAL_MS) return;
+  // Catat waktu percobaan di awal agar kegagalan tidak diulang tiap siklus idle.
+  lastSessionKeepaliveAtMs = nowMs;
+  try {
+    await client.loadSession();
+    const refreshed = await client.refreshAccessToken();
+    if (refreshed?.accessToken) {
+      logger.info("Keepalive sesi GoBiz: access token diperbarui via refresh_token (mode idle).");
+    } else {
+      logger.warn(
+        "Keepalive sesi GoBiz gagal: refresh_token tidak menghasilkan access token baru; sesi mungkin perlu login OTP ulang.",
+      );
+    }
+  } catch (err) {
+    logger.warn(`Keepalive sesi GoBiz gagal (${err.message}); dicoba lagi pada jadwal keepalive berikutnya.`);
+  }
+}
+
 async function runCycle() {
   const nowMs = Date.now();
   const needGatewayRefresh =
@@ -276,6 +299,7 @@ async function runCycle() {
       );
       lastActiveState = false;
     }
+    await maybeKeepaliveSession();
     return getNextIdleDelayMs();
   }
 
@@ -732,6 +756,7 @@ async function startAgent() {
   webhookEndpoint = `${GATEWAY_BASE_URL}/api/webhooks/gobiz`;
   client = new GoBizClient({ logger });
   startedAtMs = Date.now();
+  lastSessionKeepaliveAtMs = startedAtMs;
   shutdownAbort = new AbortController();
 
   const requestHandler = createRequestHandler({
