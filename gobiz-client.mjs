@@ -315,7 +315,7 @@ export function normalizeGoBizMutations(items, source, logger = console) {
     const tx = isJournal ? item.metadata?.transaction : item;
     if (!tx || typeof tx !== "object") continue;
 
-    const status = String(tx.status ?? "").trim().toUpperCase();
+    const status = String(tx.transaction_status ?? tx.status ?? "").trim().toUpperCase();
     if (!ALLOWED_STATUSES.has(status)) continue;
 
     const paymentType = String(tx.payment_type ?? "").trim().toUpperCase();
